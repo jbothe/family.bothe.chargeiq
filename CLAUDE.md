@@ -418,22 +418,18 @@ next move.
   duration of the `refreshConfig()` call it triggers (`buildHost().getSetting` checks that cache
   first) — without this, any settings change (`sharedCircuitA` included) would silently apply one
   generation late, only taking effect on the *next* settings save or app restart.
-- **After a Wallbox factory reset (2026-12-20, fw 6.1.20)** four things changed, all handled in
+- **After a Wallbox factory reset (2026-12-20, fw 6.1.20)** two things changed, both handled in
   `ChargeController`: (1) every profile at **stack level 1** was rejected although the charger reports
   `ChargeProfileMaxStackLevel=1`, while the same profile at **0** was accepted and obeyed at once, so
-  `STACK_LEVEL` is now 0. A bare `Rejected` gives no reason, so it was found with a temporary probe
-  that sent one-change variants of the profile (startSchedule, Relative, stack level, no
-  numberPhases, connector 0, ChargePointMaxProfile) and logged which were accepted - removed after,
-  worth rebuilding if a charger ever rejects every profile again; (2) `AuthEnabled` reset to `true`, which
-  is the "locked" state (a plug-in waits for RFID/app), so `disableChargerAuth()` sends
-  `AuthEnabled=false` once per link, but only after a profile was accepted, since with auth off the car
-  draws at plug-in; (3) the first link after a **ChargeIQ** restart is a zombie that answers nothing and
-  is replaced by the charger ~100s later, so per-run diagnostics (`dumpChargerConfig()`) only count as
-  done on an answer; (4) a first rejection on each link sends `ClearChargingProfile` and retries once,
-  for a charger whose one profile slot (`MaxChargingProfilesInstalled=1`) is taken by another id - not
-  the cause this time (nothing was installed), kept as a cheap guard. `dumpChargerConfig()` logs the
-  whole `GetConfiguration` once per run and on every boot, secrets masked (a Wallbox reports its PUK).
-  The reset also re-enabled the UniFi AP bridge fault on the Wallbox's reboot (see memory).
+  `STACK_LEVEL` is now 0. A bare `Rejected` gives no reason; it was found by sending one-change
+  variants of the profile (startSchedule, Relative, stack level, no numberPhases, connector 0,
+  ChargePointMaxProfile) and seeing which was accepted - worth repeating if a charger ever rejects
+  every profile again. (2) `AuthEnabled` reset to `true`, which is the "locked" state (a plug-in waits
+  for RFID or the app), so `disableChargerAuth()` sends `AuthEnabled=false` once per link, but only
+  after a profile was accepted, since with auth off the car draws at plug-in. A rejected or failed
+  attempt is retried after the next accepted profile. Also seen: the first link after a ChargeIQ
+  restart answers nothing and is replaced by the charger ~100s later, and the reset's reboots
+  re-triggered the UniFi AP bridge fault (see memory).
 - `SetChargingProfile` uses a **stable** `chargingProfileId`/`stackLevel` so each write replaces the
   last; writes are throttled (`writeThrottleMs`). `TxProfile` while a transaction is live, else
   `TxDefaultProfile`. `limit: 0` = pause (keep the session). **A hard cap (`householdCapAmps()` /

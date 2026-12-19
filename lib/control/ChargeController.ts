@@ -2,7 +2,7 @@
 
 import { EventEmitter } from 'events';
 import { CentralSystem } from '../ocpp/CentralSystem';
-import { ChargePoint, OcppGetConfigurationResult } from '../ocpp/ChargePoint';
+import { ChargePoint } from '../ocpp/ChargePoint';
 import {
   BootNotificationReq,
   MeterValuesReq,
@@ -163,8 +163,8 @@ const DEFAULTS: ControllerConfig = {
 const PROFILE_ID = 1;
 // 0, not 1: after a factory reset, Wallbox fw 6.1.20 rejected every profile at
 // stack level 1 despite reporting ChargeProfileMaxStackLevel=1, and accepted the
-// same profile at 0 (and obeyed it at once). Found on hardware 2026-12-20 by
-// probing one-change profile variants. Level 1 had worked before the reset.
+// same profile at 0 (and obeyed it at once). Confirmed on hardware 2026-12-20.
+// Level 1 had worked before the reset.
 const STACK_LEVEL = 0;
 const CONNECTOR_ID = 1;
 // 15s rather than 10s: SolarEdge reports roughly every 10s, so this avoids the
@@ -223,25 +223,6 @@ function fmtKwDelta(w: number): string {
 /** Amps for logs: at most one decimal, none when whole. */
 function fmtAmps(a: number): string {
   return `${Math.round(a * 10) / 10}A`;
-}
-
-/** Configuration keys whose values never go in a log. */
-const SECRET_CONFIG_KEYS = /^(PUK|.*Password|AuthorizationKey)$/i;
-
-/**
- * One log line for a GetConfiguration.conf: every key as `key=value`, `(ro)` on
- * read-only ones, sorted, plus any keys the charger said it doesn't know.
- * Secrets are masked: a Wallbox reports its unlock PUK here in clear text.
- * Diagnostic only - see dumpChargerConfig().
- */
-export function formatChargerConfig(res: OcppGetConfigurationResult | undefined): string {
-  const keys = [...(res?.configurationKey ?? [])].sort((a, b) => a.key.localeCompare(b.key));
-  const shown = (k: { key: string; value?: string }) => (
-    k.value && SECRET_CONFIG_KEYS.test(k.key) ? '***' : k.value ?? ''
-  );
-  const body = keys.map((k) => `${k.key}=${shown(k)}${k.readonly ? ' (ro)' : ''}`).join(', ');
-  const unknown = res?.unknownKey?.length ? `; unknown: ${res.unknownKey.join(', ')}` : '';
-  return `${keys.length} keys: ${body || '(none)'}${unknown}`;
 }
 
 /**
@@ -440,18 +421,9 @@ export class ChargeController {
   private loggedMeasurands = new Set<string>();
 
   /**
-   * Whether the charger's full configuration has been logged this app run - see
-   * dumpChargerConfig(). Set on an answer, not an attempt. Bind only dumps it
-   * until one succeeds (a flapping link would
-   * otherwise repeat ~100 keys per reconnect); a BootNotification always does,
-   * since a reboot is exactly when the charger's configuration may have changed.
+   * AuthEnabled=false has been sent and not failed on this connection - see
+   * disableChargerAuth(). Cleared on every bind and on a failed attempt.
    */
-  private configDumped = false;
-
-  /** A ClearChargingProfile has been tried on this connection - see writeProfile(). */
-  private profilesCleared = false;
-
-  /** AuthEnabled=false has been sent on this connection - see disableChargerAuth(). */
   private authDisableSent = false;
 
   /** Fingerprint of the last [solar] line logged - see onSolarSample(). */
@@ -908,14 +880,12 @@ export class ChargeController {
     this.unboundAt = null;
     this.statusSinceBind = false;
     this.solarEvaluatedSinceBind = false;
-    this.profilesCleared = false;
     this.authDisableSent = false;
     if (this.cp === cp) {
       // Same ChargePoint reconnected (its client was swapped) - not a fresh
       // bind, but still worth a fresh status, and a tick to resync the limit.
       this.host.log(`[charger] reconnected (${cp.identity})`);
       this.requestFreshState();
-      if (!this.configDumped) this.dumpChargerConfig();
       this.tick(new Date(), 'reconnect');
       return;
     }
@@ -932,7 +902,6 @@ export class ChargeController {
         info.firmwareVersion ? ` fw=${info.firmwareVersion}` : ''
       }${info.chargePointSerialNumber ? ` sn=${info.chargePointSerialNumber}` : ''}`);
       this.configureCharger().catch((e) => this.host.error('configureCharger', e));
-      this.dumpChargerConfig();
     });
     onCp('status', (i: StatusNotificationReq) => this.onStatus(i));
     onCp('meterValues', (r: Readings, _raw: MeterValuesReq) => this.onMeterValues(r));
@@ -957,7 +926,6 @@ export class ChargeController {
 
     this.requestFreshState();
     this.configureCharger().catch((e) => this.host.error('configureCharger', e));
-    if (!this.configDumped) this.dumpChargerConfig();
 
     this.host.log(`Controller bound to ${cp.identity}`);
     this.tick(new Date(), 'bind');
@@ -978,27 +946,6 @@ export class ChargeController {
   }
 
   /**
-   * Logs the charger's whole OCPP configuration (GetConfiguration with no keys).
-   * Purely diagnostic, never read back: it's what makes a charger-side setting
-   * visible without the vendor's tools. Added after a Wallbox factory reset left
-   * every SetChargingProfile rejected, with SmartCharging support, the profile
-   * stack limit and AuthEnabled all candidates and no way to tell which.
-   */
-  private dumpChargerConfig(): void {
-    const { cp } = this;
-    if (!cp) return;
-    // Marked only once the charger answers: after an app restart this Wallbox's
-    // first connection can be a zombie that answers nothing and is replaced ~100s
-    // later, and a dump spent on that one left the working link with none.
-    cp.getConfiguration()
-      .then((res) => {
-        this.configDumped = true;
-        this.host.log(`[charger] config ${formatChargerConfig(res)}`);
-      })
-      .catch((e) => this.host.log(`[charger] GetConfiguration failed: ${(e as Error).message}`));
-  }
-
-  /**
    * Turns the charger's own authorization off (AuthEnabled=false), once per
    * connection, and only after it has accepted a charging profile. ChargeIQ
    * accepts every idTag anyway, so the charger's check only adds a lock: with it
@@ -1006,14 +953,22 @@ export class ChargeController {
    * reset turns it back on (confirmed 2026-12-20; before that it started sessions
    * itself as `NoAuthorization`). Gated on an accepted profile because with auth
    * off the car starts drawing at plug-in, so ChargeIQ's limit must already hold.
+   * A rejection or failure clears the flag, so the next accepted write retries it.
    */
   private disableChargerAuth(): void {
     const { cp } = this;
     if (!cp || this.authDisableSent) return;
     this.authDisableSent = true;
+    const failed = (why: string) => {
+      if (this.cp === cp) this.authDisableSent = false;
+      this.host.log(`[charger] AuthEnabled=false ${why} - will retry after the next accepted profile`);
+    };
     cp.changeConfiguration('AuthEnabled', 'false')
-      .then((status) => this.host.log(`[charger] AuthEnabled=false ${status === 'Accepted' ? 'accepted' : status}`))
-      .catch((e) => this.host.log(`[charger] AuthEnabled=false failed: ${(e as Error).message}`));
+      .then((status) => {
+        if (status === 'Accepted') this.host.log('[charger] AuthEnabled=false accepted');
+        else failed(status);
+      })
+      .catch((e) => failed(`failed (${(e as Error).message})`));
   }
 
   private async configureCharger(): Promise<void> {
@@ -2419,33 +2374,16 @@ export class ChargeController {
     const kind = txId != null ? `TxProfile tx=${txId}` : 'TxDefaultProfile';
     this.host.log(`[charger] setting profile: ${amps}A (${kind})`);
     let landed = false;
-    const send = (tx: number | null) => this.cp!.setChargingProfile({
-      limitAmps: amps,
-      connectorId: CONNECTOR_ID,
-      transactionId: tx ?? undefined,
-      numberPhases: this.cfg.phases,
-      chargingProfileId: PROFILE_ID,
-      stackLevel: STACK_LEVEL,
-    });
     try {
-      let accepted = await send(txId);
+      let accepted = await this.cp.setChargingProfile({
+        limitAmps: amps,
+        connectorId: CONNECTOR_ID,
+        transactionId: txId ?? undefined,
+        numberPhases: this.cfg.phases,
+        chargingProfileId: PROFILE_ID,
+        stackLevel: STACK_LEVEL,
+      });
       this.host.log(`[charger] profile ${accepted ? 'accepted' : 'rejected'}`);
-      // The Wallbox holds one profile (MaxChargingProfilesInstalled=1), and one
-      // installed under another id - after a factory reset, or by the vendor's
-      // cloud - takes the slot, so every profile ChargeIQ sends is rejected.
-      // Confirmed on hardware 2026-12-20. Clear them all once per connection and
-      // retry; once is enough, since the slot then holds ChargeIQ's own id.
-      if (!accepted && !this.profilesCleared && this.cp?.connected) {
-        this.profilesCleared = true;
-        const cleared = await this.cp.clearChargingProfile();
-        this.host.log(`[charger] cleared installed charging profiles (${
-          cleared ? 'some removed' : 'none reported'
-        }) - retrying`);
-        if (this.cp?.connected && this.transactionId === txId) {
-          accepted = await send(txId);
-          this.host.log(`[charger] profile after clearing ${accepted ? 'accepted' : 'rejected'}`);
-        }
-      }
       // A rejected TxProfile is most often a transaction id the charger does
       // not recognise. TxDefaultProfile needs no transaction id and is already
       // known to be obeyed on this hardware, so retry once immediately.
@@ -2453,15 +2391,21 @@ export class ChargeController {
       // that started while the call was in flight.
       if (!accepted && txId != null && this.transactionId === txId && this.cp?.connected) {
         this.host.log('[charger] retrying as TxDefaultProfile (no transaction id)');
-        accepted = await send(null);
+        accepted = await this.cp.setChargingProfile({
+          limitAmps: amps,
+          connectorId: CONNECTOR_ID,
+          numberPhases: this.cfg.phases,
+          chargingProfileId: PROFILE_ID,
+          stackLevel: STACK_LEVEL,
+        });
         this.host.log(`[charger] profile retry ${accepted ? 'accepted' : 'rejected'}`);
       }
       // Unless a reconnect or new session has made this acceptance meaningless.
       if (accepted && epoch === this.appliedEpoch) {
         this.appliedAmps = amps;
         this.host.setCapability('charge_current_applied', amps);
-        landed = true;
         this.disableChargerAuth();
+        landed = true;
       }
     } catch (err) {
       this.host.error('SetChargingProfile failed:', (err as Error).message);

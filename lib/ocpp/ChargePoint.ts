@@ -46,7 +46,7 @@ interface OcppChargingProfile {
 }
 
 /** OCPP 1.6 GetConfiguration.conf. */
-export interface OcppGetConfigurationResult {
+interface OcppGetConfigurationResult {
   configurationKey?: Array<{ key: string; readonly: boolean; value?: string }>;
   unknownKey?: string[];
 }
