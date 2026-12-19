@@ -33,20 +33,22 @@ export interface RpcClient {
 export type AuthorizePolicy = (idTag: string) => boolean;
 
 /** OCPP 1.6 ChargingProfile, as sent in SetChargingProfile.req. */
-interface OcppChargingProfile {
+export interface OcppChargingProfile {
   chargingProfileId: number;
   stackLevel: number;
-  chargingProfilePurpose: 'TxProfile' | 'TxDefaultProfile';
-  chargingProfileKind: 'Absolute';
+  chargingProfilePurpose: 'TxProfile' | 'TxDefaultProfile' | 'ChargePointMaxProfile';
+  chargingProfileKind: 'Absolute' | 'Relative';
   chargingSchedule: {
     chargingRateUnit: 'A';
-    chargingSchedulePeriod: [{ startPeriod: number; limit: number; numberPhases: number }];
+    startSchedule?: string;
+    duration?: number;
+    chargingSchedulePeriod: [{ startPeriod: number; limit: number; numberPhases?: number }];
   };
   transactionId?: number;
 }
 
 /** OCPP 1.6 GetConfiguration.conf. */
-interface OcppGetConfigurationResult {
+export interface OcppGetConfigurationResult {
   configurationKey?: Array<{ key: string; readonly: boolean; value?: string }>;
   unknownKey?: string[];
 }
@@ -424,6 +426,17 @@ export class ChargePoint extends EventEmitter {
       csChargingProfiles,
     });
     return res?.status === 'Accepted';
+  }
+
+  /**
+   * Sends a caller-built profile and returns the charger's raw status
+   * (Accepted / Rejected / NotSupported). For diagnostics - see
+   * ChargeController.probeProfileVariants() - where the exact profile is the
+   * thing under test.
+   */
+  async setChargingProfileRaw(connectorId: number, csChargingProfiles: OcppChargingProfile): Promise<string> {
+    const res = await this.requireClient().call('SetChargingProfile', { connectorId, csChargingProfiles });
+    return res?.status ?? 'Unknown';
   }
 
   async clearChargingProfile(chargingProfileId?: number): Promise<boolean> {

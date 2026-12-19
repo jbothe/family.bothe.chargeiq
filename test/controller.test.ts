@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
 import {
-  ChargeController, ControllerHost, ChargingTokens, fmtDuration, statusDetail, toChargingState, toTargetPowerMode,
+  ChargeController, ControllerHost, ChargingTokens, fmtDuration, formatChargerConfig, profileVariants, statusDetail, toChargingState, toTargetPowerMode,
 } from '../lib/control/ChargeController';
 import { CentralSystem } from '../lib/ocpp/CentralSystem';
 import { ChargePoint, RpcClient } from '../lib/ocpp/ChargePoint';
@@ -2149,6 +2149,99 @@ test('a boot event triggers configureCharger(), which logs rather than throws on
     'a rejected ChangeConfiguration is caught and logged, not left to crash the controller');
 });
 
+test('formatChargerConfig() lists every key sorted, marks read-only ones, and reports unknown keys', () => {
+  assert.equal(
+    formatChargerConfig({
+      configurationKey: [
+        { key: 'ChargeProfileMaxStackLevel', readonly: true, value: '0' },
+        { key: 'AuthEnabled', readonly: false, value: 'true' },
+        { key: 'NoValue', readonly: false },
+      ],
+      unknownKey: ['Bogus'],
+    }),
+    '3 keys: AuthEnabled=true, ChargeProfileMaxStackLevel=0 (ro), NoValue=; unknown: Bogus',
+  );
+  assert.equal(
+    formatChargerConfig({
+      configurationKey: [
+        { key: 'PUK', readonly: true, value: '12345678' },
+        { key: 'WebSocketPassword', readonly: false, value: 'hunter2' },
+        { key: 'AuthorizationKey', readonly: false, value: 'abc' },
+        { key: 'WebSocketUser', readonly: false, value: '6c2939' },
+      ],
+    }),
+    '4 keys: AuthorizationKey=***, PUK=*** (ro), WebSocketPassword=***, WebSocketUser=6c2939',
+    'secrets are masked; a Wallbox reports its unlock PUK in clear text',
+  );
+  assert.equal(formatChargerConfig({ configurationKey: [{ key: 'WebSocketPassword', readonly: false, value: '' }] }),
+    '1 keys: WebSocketPassword=', 'an empty secret stays visibly empty');
+  assert.equal(formatChargerConfig({}), '0 keys: (none)');
+  assert.equal(formatChargerConfig(undefined), '0 keys: (none)');
+});
+
+test('the charger configuration is dumped until a bind gets an answer, then only on boot; a failure only logs', async () => {
+  // Starts failing: a zombie first connection after an app restart answers nothing.
+  let fail = true;
+  const getConfigCalls: unknown[] = [];
+  const fakeClient: RpcClient = {
+    identity: 'X',
+    handle: () => {},
+    call: async (method: string, params?: unknown) => {
+      if (method === 'GetConfiguration') {
+        getConfigCalls.push(params);
+        if (fail) throw new Error('Call timeout');
+        return { configurationKey: [{ key: 'AuthEnabled', readonly: false, value: 'true' }] };
+      }
+      return { status: 'Accepted' };
+    },
+    close: async () => {},
+    on: () => {},
+  };
+  const cp = new ChargePoint({ identity: 'X', authorize: () => true, nextTransactionId: () => 1 });
+  cp.attach(fakeClient);
+  const logs: string[] = [];
+  const host: ControllerHost = {
+    identity: 'X',
+    setCapability: () => {},
+    getSetting: <T>(k: string) => ({
+      minAmps: 6, maxAmps: 32, phases: 1, voltage: 230, maxHouseholdA: 63, householdPhases: 1,
+    } as Record<string, unknown>)[k] as T,
+    getStore: <T>(k: string) => ({ schedule: [] } as Record<string, unknown>)[k] as T,
+    setStore: async () => {},
+    setAvailable: () => {},
+    setUnavailable: () => {},
+    setWarning: () => {},
+    log: (...a) => {
+      logs.push(a.join(' '));
+    },
+    error: () => {},
+  };
+  const cs = { getChargePoint: () => cp, on: () => {}, removeListener: () => {} } as unknown as CentralSystem;
+  const c = new ChargeController(host, cs);
+  c.init();
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  await settle();
+  assert.equal(getConfigCalls.length, 1, 'tried on the first bind');
+  assert.deepEqual(getConfigCalls[0], {}, 'asks for every key, not a list');
+  assert.ok(logs.includes('[charger] GetConfiguration failed: Call timeout'));
+
+  const rebind = () => (c as unknown as { bind(p: ChargePoint): void }).bind(cp);
+  fail = false;
+  rebind();
+  await settle();
+  assert.equal(getConfigCalls.length, 2, 'a failed attempt leaves the next bind to try again');
+  assert.ok(logs.includes('[charger] config 1 keys: AuthEnabled=true'));
+
+  rebind();
+  await settle();
+  assert.equal(getConfigCalls.length, 2, 'once answered, a reconnect does not repeat it');
+
+  cp.emit('boot', { chargePointVendor: 'Wallbox', chargePointModel: 'Pulsar Max' });
+  await settle();
+  assert.equal(getConfigCalls.length, 3, 'a boot always dumps it again');
+  c.destroy();
+});
+
 test('changing the MeterValues interval setting sends it to a connected charger straight away', async () => {
   // Otherwise the charger only hears it on bind/boot. Confirmed on hardware: a
   // 10s -> 5s change waited for the Wallbox's next reconnect to take effect.
@@ -3548,17 +3641,23 @@ test('a StopTransaction for an id we were not tracking is called out explicitly'
  * A controller whose charger can be told to reject any TxProfile (i.e. not
  * recognise the transaction id), for the write-retry path.
  */
-function makeRetryController(rejectTxProfile: boolean): {
+function makeRetryController(rejectTxProfile: boolean, rejectAll: 'never' | 'untilCleared' | 'always' = 'never'): {
   c: ChargeController; cp: ChargePoint; logs: string[];
   profileTxIds: () => (number | undefined)[];
+  methods: () => string[];
+  configured: () => string[];
 } {
   const calls: { method: string; params?: Record<string, unknown> }[] = [];
+  // 'untilCleared': another profile holds the charger's only slot until a ClearChargingProfile.
+  let slotTaken = rejectAll !== 'never';
   const fakeClient: RpcClient = {
     identity: 'X',
     handle: () => {},
     call: async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
+      if (method === 'ClearChargingProfile' && rejectAll === 'untilCleared') slotTaken = false;
       if (method !== 'SetChargingProfile') return { status: 'Accepted' };
+      if (slotTaken) return { status: 'Rejected' };
       const profile = (params as { csChargingProfiles?: { transactionId?: number } }).csChargingProfiles;
       return { status: profile?.transactionId != null && rejectTxProfile ? 'Rejected' : 'Accepted' };
     },
@@ -3597,6 +3696,9 @@ function makeRetryController(rejectTxProfile: boolean): {
     logs,
     profileTxIds: () => calls.filter((x) => x.method === 'SetChargingProfile')
       .map((x) => (x.params as { csChargingProfiles: { transactionId?: number } }).csChargingProfiles.transactionId),
+    methods: () => calls.map((x) => x.method).filter((m) => m === 'SetChargingProfile' || m === 'ClearChargingProfile'),
+    configured: () => calls.filter((x) => x.method === 'ChangeConfiguration')
+      .map((x) => `${(x.params as { key: string }).key}=${(x.params as { value: string }).value}`),
   };
 }
 
@@ -3613,8 +3715,9 @@ test('a rejected TxProfile write is retried once as TxDefaultProfile, which need
   c.setSolarTarget(21);
   await settle();
 
-  assert.deepEqual(profileTxIds(), [48, undefined],
-    'the rejected TxProfile is followed immediately by a TxDefaultProfile, not left until the target next moves');
+  assert.deepEqual(profileTxIds(), [48, 48, undefined],
+    'the rejected TxProfile is retried once after clearing, then immediately as a TxDefaultProfile, '
+    + 'not left until the target next moves');
   assert.ok(logs.some((l) => l.includes('retrying as TxDefaultProfile')));
   assert.ok(logs.some((l) => l.includes('profile retry accepted')));
 });
@@ -3625,6 +3728,136 @@ test('an accepted TxProfile write is not followed by a pointless retry', async (
   c.setSolarTarget(21);
   await settle();
   assert.deepEqual(profileTxIds(), [48], 'the retry is specific to a rejection');
+});
+
+test('a profile rejected because another holds the only slot is cleared and retried, then auth is turned off', async () => {
+  // Hardware 2026-12-20: after a factory reset every profile came back rejected on a
+  // charger with MaxChargingProfilesInstalled=1.
+  const {
+    c, cp, logs, methods, configured,
+  } = makeRetryController(false, 'untilCleared');
+  cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
+  c.setSolarTarget(21);
+  await settle();
+  await settle();
+  assert.deepEqual(methods(), ['SetChargingProfile', 'ClearChargingProfile', 'SetChargingProfile']);
+  assert.ok(logs.some((l) => l.includes('cleared installed charging profiles')));
+  assert.ok(logs.some((l) => l.includes('profile after clearing accepted')));
+  assert.equal(c.getDiagnostics().limitA, 21);
+  assert.deepEqual(configured().filter((x) => x.startsWith('AuthEnabled')), ['AuthEnabled=false'],
+    'auth goes off only once a limit holds');
+  assert.ok(logs.some((l) => l.includes('[charger] AuthEnabled=false accepted')));
+
+  c.setSolarTarget(15);
+  await new Promise((r) => setTimeout(r, 20));
+  await settle();
+  assert.deepEqual(configured().filter((x) => x.startsWith('AuthEnabled')), ['AuthEnabled=false'],
+    'sent once per connection, not on every write');
+});
+
+test('profileVariants() changes one thing each, and the charger-wide ceiling is never a pause', () => {
+  const now = new Date('2026-12-20T00:00:00Z');
+  const v = profileVariants(0, 32, 1, now);
+  const byLabel = (l: string) => v.find((x) => x.label.startsWith(l))!;
+  assert.equal(byLabel('TxDefault Absolute +startSchedule').profile.chargingSchedule.startSchedule, now.toISOString());
+  assert.equal(byLabel('TxDefault Relative').profile.chargingProfileKind, 'Relative');
+  assert.equal(byLabel('TxDefault Relative').profile.chargingSchedule.startSchedule, undefined);
+  assert.equal(byLabel('TxDefault stackLevel 1').profile.stackLevel, 1, 'the stack level ChargeIQ does not use');
+  assert.equal(byLabel('TxDefault without numberPhases').profile.chargingSchedule.chargingSchedulePeriod[0].numberPhases,
+    undefined);
+  assert.equal(byLabel('TxDefault on connector 0').connectorId, 0);
+  const max = v[v.length - 1];
+  assert.equal(max.profile.chargingProfilePurpose, 'ChargePointMaxProfile', 'the ceiling goes last');
+  assert.equal(max.profile.chargingSchedule.chargingSchedulePeriod[0].limit, 32,
+    'at maxAmps, so it can never pause the whole charger');
+  for (const x of v.slice(0, -1)) {
+    assert.equal(x.profile.chargingSchedule.chargingSchedulePeriod[0].limit, 0);
+    assert.equal(x.profile.chargingProfilePurpose, 'TxDefaultProfile');
+  }
+});
+
+test('when every write is rejected, the variants are probed once per run, stopping at the first accepted', async () => {
+  const sent: { connectorId: number; profile: { chargingSchedule: { startSchedule?: string } } }[] = [];
+  const fakeClient: RpcClient = {
+    identity: 'X',
+    handle: () => {},
+    call: async (method: string, params?: Record<string, unknown>) => {
+      if (method !== 'SetChargingProfile') return { status: 'Accepted' };
+      const p = params as { connectorId: number; csChargingProfiles: { chargingSchedule: { startSchedule?: string } } };
+      sent.push({ connectorId: p.connectorId, profile: p.csChargingProfiles });
+      // This charger only takes an Absolute profile that carries a startSchedule.
+      return { status: p.csChargingProfiles.chargingSchedule.startSchedule ? 'Accepted' : 'Rejected' };
+    },
+    close: async () => {},
+    on: () => {},
+  };
+  const cp = new ChargePoint({ identity: 'X', authorize: () => true, nextTransactionId: () => 1 });
+  cp.attach(fakeClient);
+  const logs: string[] = [];
+  const caps: Record<string, unknown> = {};
+  const host: ControllerHost = {
+    identity: 'X',
+    setCapability: (k, v) => {
+      caps[k] = v;
+    },
+    getSetting: <T>(k: string) => ({
+      minAmps: 6, maxAmps: 32, phases: 1, voltage: 230, maxHouseholdA: 60, householdPhases: 1, writeThrottleMs: 0,
+    } as Record<string, unknown>)[k] as T,
+    getStore: <T>(k: string) => ({ schedule: [] } as Record<string, unknown>)[k] as T,
+    setStore: async () => {},
+    setAvailable: () => {},
+    setUnavailable: () => {},
+    setWarning: () => {},
+    log: (...a) => {
+      logs.push(a.join(' '));
+    },
+    error: () => {},
+  };
+  const cs = { getChargePoint: () => cp, on: () => {}, removeListener: () => {} } as unknown as CentralSystem;
+  const c = new ChargeController(host, cs);
+  c.init();
+  cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
+  c.setSolarTarget(21);
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal((sent[0].profile as unknown as { stackLevel: number }).stackLevel, 0,
+    'normal writes use stack level 0 - Wallbox fw 6.1.20 rejects 1');
+  assert.ok(logs.includes('[charger] every profile rejected - probing 6 variants at 21A'));
+  assert.ok(logs.includes('[charger] profile probe TxDefault Absolute +startSchedule: Accepted'));
+  assert.ok(!logs.some((l) => l.includes('profile probe TxDefault Relative')), 'stops at the first accepted');
+  assert.ok(logs.includes('[charger] profile probe done'));
+  assert.equal(caps.charge_current_applied, undefined, 'a probe acceptance is reported, not adopted');
+
+  const before = sent.length;
+  c.setSolarTarget(15);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!sent.slice(before).some((x) => x.profile.chargingSchedule.startSchedule),
+    'probed once per run, not on every rejected write');
+  c.destroy();
+});
+
+test('a charger that rejects every profile is cleared once per connection, and auth stays on', async () => {
+  const {
+    c, cp, methods, configured,
+  } = makeRetryController(false, 'always');
+  cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
+  c.setSolarTarget(21);
+  await settle();
+  await settle();
+  c.setSolarTarget(15);
+  await new Promise((r) => setTimeout(r, 20));
+  await settle();
+  assert.equal(methods().filter((m) => m === 'ClearChargingProfile').length, 1, 'not on every rejected write');
+  assert.ok(methods().filter((m) => m === 'SetChargingProfile').length >= 2);
+  assert.deepEqual(configured().filter((x) => x.startsWith('AuthEnabled')), [],
+    'with no limit holding, turning auth off would let the car draw the full current at plug-in');
+
+  // A new connection gets one more clear.
+  (c as unknown as { bind(p: ChargePoint): void }).bind(cp);
+  c.setSolarTarget(16);
+  await new Promise((r) => setTimeout(r, 20));
+  await settle();
+  assert.equal(methods().filter((m) => m === 'ClearChargingProfile').length, 2);
 });
 
 // ---------------------------------------------------------------------------
@@ -3886,6 +4119,8 @@ function makeWriteRig(writeThrottleMs: number): {
   };
   const cs = new FakeCentralSystem() as unknown as CentralSystem;
   const c = new ChargeController(host, cs);
+  // These tests count write cadence; the one-off variant probe is tested on its own.
+  (c as unknown as { profileProbed: boolean }).profileProbed = true;
   c.init();
   cs.emit('connect', cp);
   cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
@@ -3953,13 +4188,13 @@ test('a rejected write is retried on the next tick instead of being abandoned', 
   writes.length = 0;
   await c.startManual(16);
   await waitMs();
-  assert.deepEqual(writes, [16], 'attempted once, and rejected');
+  assert.deepEqual(writes, [16, 16], 'attempted, and retried once after clearing installed profiles - both rejected');
   assert.equal(caps.charge_current_applied, 0, 'the applied limit stays at the last one the charger took');
 
   setReject(false);
   c.tick(new Date(), 'timer'); // previously: target unchanged, so nothing was ever sent again
   await waitMs();
-  assert.deepEqual(writes, [16, 16]);
+  assert.deepEqual(writes, [16, 16, 16]);
   assert.equal(caps.charge_current_applied, 16, 'and once accepted, it is recorded as applied');
   c.destroy();
 });
