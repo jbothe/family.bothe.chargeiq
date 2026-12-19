@@ -421,8 +421,10 @@ next move.
 - **After a Wallbox factory reset (2026-12-20, fw 6.1.20)** four things changed, all handled in
   `ChargeController`: (1) every profile at **stack level 1** was rejected although the charger reports
   `ChargeProfileMaxStackLevel=1`, while the same profile at **0** was accepted and obeyed at once, so
-  `STACK_LEVEL` is now 0 (found by `probeProfileVariants()`, a once-per-run probe of one-change
-  variants that runs when every write on a link is rejected); (2) `AuthEnabled` reset to `true`, which
+  `STACK_LEVEL` is now 0. A bare `Rejected` gives no reason, so it was found with a temporary probe
+  that sent one-change variants of the profile (startSchedule, Relative, stack level, no
+  numberPhases, connector 0, ChargePointMaxProfile) and logged which were accepted - removed after,
+  worth rebuilding if a charger ever rejects every profile again; (2) `AuthEnabled` reset to `true`, which
   is the "locked" state (a plug-in waits for RFID/app), so `disableChargerAuth()` sends
   `AuthEnabled=false` once per link, but only after a profile was accepted, since with auth off the car
   draws at plug-in; (3) the first link after a **ChargeIQ** restart is a zombie that answers nothing and

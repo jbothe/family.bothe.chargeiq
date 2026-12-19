@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
 import {
-  ChargeController, ControllerHost, ChargingTokens, fmtDuration, formatChargerConfig, profileVariants, statusDetail, toChargingState, toTargetPowerMode,
+  ChargeController, ControllerHost, ChargingTokens, fmtDuration, formatChargerConfig, statusDetail, toChargingState, toTargetPowerMode,
 } from '../lib/control/ChargeController';
 import { CentralSystem } from '../lib/ocpp/CentralSystem';
 import { ChargePoint, RpcClient } from '../lib/ocpp/ChargePoint';
@@ -3755,62 +3755,36 @@ test('a profile rejected because another holds the only slot is cleared and retr
     'sent once per connection, not on every write');
 });
 
-test('profileVariants() changes one thing each, and the charger-wide ceiling is never a pause', () => {
-  const now = new Date('2026-12-20T00:00:00Z');
-  const v = profileVariants(0, 32, 1, now);
-  const byLabel = (l: string) => v.find((x) => x.label.startsWith(l))!;
-  assert.equal(byLabel('TxDefault Absolute +startSchedule').profile.chargingSchedule.startSchedule, now.toISOString());
-  assert.equal(byLabel('TxDefault Relative').profile.chargingProfileKind, 'Relative');
-  assert.equal(byLabel('TxDefault Relative').profile.chargingSchedule.startSchedule, undefined);
-  assert.equal(byLabel('TxDefault stackLevel 1').profile.stackLevel, 1, 'the stack level ChargeIQ does not use');
-  assert.equal(byLabel('TxDefault without numberPhases').profile.chargingSchedule.chargingSchedulePeriod[0].numberPhases,
-    undefined);
-  assert.equal(byLabel('TxDefault on connector 0').connectorId, 0);
-  const max = v[v.length - 1];
-  assert.equal(max.profile.chargingProfilePurpose, 'ChargePointMaxProfile', 'the ceiling goes last');
-  assert.equal(max.profile.chargingSchedule.chargingSchedulePeriod[0].limit, 32,
-    'at maxAmps, so it can never pause the whole charger');
-  for (const x of v.slice(0, -1)) {
-    assert.equal(x.profile.chargingSchedule.chargingSchedulePeriod[0].limit, 0);
-    assert.equal(x.profile.chargingProfilePurpose, 'TxDefaultProfile');
-  }
-});
-
-test('when every write is rejected, the variants are probed once per run, stopping at the first accepted', async () => {
-  const sent: { connectorId: number; profile: { chargingSchedule: { startSchedule?: string } } }[] = [];
+test('charging profiles go out at stack level 0', async () => {
+  // Wallbox fw 6.1.20 rejected every profile at stack level 1 after a factory
+  // reset (despite ChargeProfileMaxStackLevel=1) and accepted the same at 0.
+  const levels: number[] = [];
   const fakeClient: RpcClient = {
     identity: 'X',
     handle: () => {},
     call: async (method: string, params?: Record<string, unknown>) => {
-      if (method !== 'SetChargingProfile') return { status: 'Accepted' };
-      const p = params as { connectorId: number; csChargingProfiles: { chargingSchedule: { startSchedule?: string } } };
-      sent.push({ connectorId: p.connectorId, profile: p.csChargingProfiles });
-      // This charger only takes an Absolute profile that carries a startSchedule.
-      return { status: p.csChargingProfiles.chargingSchedule.startSchedule ? 'Accepted' : 'Rejected' };
+      if (method === 'SetChargingProfile') {
+        levels.push((params as { csChargingProfiles: { stackLevel: number } }).csChargingProfiles.stackLevel);
+      }
+      return { status: 'Accepted' };
     },
     close: async () => {},
     on: () => {},
   };
   const cp = new ChargePoint({ identity: 'X', authorize: () => true, nextTransactionId: () => 1 });
   cp.attach(fakeClient);
-  const logs: string[] = [];
-  const caps: Record<string, unknown> = {};
   const host: ControllerHost = {
     identity: 'X',
-    setCapability: (k, v) => {
-      caps[k] = v;
-    },
+    setCapability: () => {},
     getSetting: <T>(k: string) => ({
-      minAmps: 6, maxAmps: 32, phases: 1, voltage: 230, maxHouseholdA: 60, householdPhases: 1, writeThrottleMs: 0,
+      minAmps: 6, maxAmps: 32, phases: 1, voltage: 230, maxHouseholdA: 60, householdPhases: 1,
     } as Record<string, unknown>)[k] as T,
     getStore: <T>(k: string) => ({ schedule: [] } as Record<string, unknown>)[k] as T,
     setStore: async () => {},
     setAvailable: () => {},
     setUnavailable: () => {},
     setWarning: () => {},
-    log: (...a) => {
-      logs.push(a.join(' '));
-    },
+    log: () => {},
     error: () => {},
   };
   const cs = { getChargePoint: () => cp, on: () => {}, removeListener: () => {} } as unknown as CentralSystem;
@@ -3819,20 +3793,8 @@ test('when every write is rejected, the variants are probed once per run, stoppi
   cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
   c.setSolarTarget(21);
   await new Promise((r) => setTimeout(r, 20));
-
-  assert.equal((sent[0].profile as unknown as { stackLevel: number }).stackLevel, 0,
-    'normal writes use stack level 0 - Wallbox fw 6.1.20 rejects 1');
-  assert.ok(logs.includes('[charger] every profile rejected - probing 6 variants at 21A'));
-  assert.ok(logs.includes('[charger] profile probe TxDefault Absolute +startSchedule: Accepted'));
-  assert.ok(!logs.some((l) => l.includes('profile probe TxDefault Relative')), 'stops at the first accepted');
-  assert.ok(logs.includes('[charger] profile probe done'));
-  assert.equal(caps.charge_current_applied, undefined, 'a probe acceptance is reported, not adopted');
-
-  const before = sent.length;
-  c.setSolarTarget(15);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(!sent.slice(before).some((x) => x.profile.chargingSchedule.startSchedule),
-    'probed once per run, not on every rejected write');
+  assert.ok(levels.length >= 1);
+  assert.ok(levels.every((l) => l === 0), `stack levels sent: ${levels.join(',')}`);
   c.destroy();
 });
 
@@ -4119,8 +4081,6 @@ function makeWriteRig(writeThrottleMs: number): {
   };
   const cs = new FakeCentralSystem() as unknown as CentralSystem;
   const c = new ChargeController(host, cs);
-  // These tests count write cadence; the one-off variant probe is tested on its own.
-  (c as unknown as { profileProbed: boolean }).profileProbed = true;
   c.init();
   cs.emit('connect', cp);
   cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });

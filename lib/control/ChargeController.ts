@@ -2,7 +2,7 @@
 
 import { EventEmitter } from 'events';
 import { CentralSystem } from '../ocpp/CentralSystem';
-import { ChargePoint, OcppChargingProfile, OcppGetConfigurationResult } from '../ocpp/ChargePoint';
+import { ChargePoint, OcppGetConfigurationResult } from '../ocpp/ChargePoint';
 import {
   BootNotificationReq,
   MeterValuesReq,
@@ -163,8 +163,8 @@ const DEFAULTS: ControllerConfig = {
 const PROFILE_ID = 1;
 // 0, not 1: after a factory reset, Wallbox fw 6.1.20 rejected every profile at
 // stack level 1 despite reporting ChargeProfileMaxStackLevel=1, and accepted the
-// same profile at 0 (and obeyed it at once). Found by probeProfileVariants(),
-// hardware 2026-12-20. Stack level 1 had worked on the firmware before the reset.
+// same profile at 0 (and obeyed it at once). Found on hardware 2026-12-20 by
+// probing one-change profile variants. Level 1 had worked before the reset.
 const STACK_LEVEL = 0;
 const CONNECTOR_ID = 1;
 // 15s rather than 10s: SolarEdge reports roughly every 10s, so this avoids the
@@ -223,53 +223,6 @@ function fmtKwDelta(w: number): string {
 /** Amps for logs: at most one decimal, none when whole. */
 function fmtAmps(a: number): string {
   return `${Math.round(a * 10) / 10}A`;
-}
-
-/** One SetChargingProfile shape for probeProfileVariants() to try. */
-export interface ProfileVariant {
-  label: string;
-  connectorId: number;
-  profile: OcppChargingProfile;
-}
-
-/**
- * The profile shapes probeProfileVariants() tries, each one change away from the
- * TxDefaultProfile ChargeIQ normally sends, so whichever is accepted names what
- * the charger objected to. The ChargePointMaxProfile goes last and at `maxAmps`:
- * it is a ceiling on the whole charger, so it must never be sent at a pause.
- */
-export function profileVariants(amps: number, maxAmps: number, phases: number, now: Date): ProfileVariant[] {
-  const base = (): OcppChargingProfile => ({
-    chargingProfileId: PROFILE_ID,
-    stackLevel: STACK_LEVEL,
-    chargingProfilePurpose: 'TxDefaultProfile',
-    chargingProfileKind: 'Absolute',
-    chargingSchedule: {
-      chargingRateUnit: 'A',
-      chargingSchedulePeriod: [{ startPeriod: 0, limit: amps, numberPhases: phases }],
-    },
-  });
-  const startSchedule = now.toISOString();
-  const withStart = base();
-  withStart.chargingSchedule.startSchedule = startSchedule;
-  const relative = base();
-  relative.chargingProfileKind = 'Relative';
-  const otherStack = base();
-  otherStack.stackLevel = STACK_LEVEL === 0 ? 1 : 0;
-  const noPhases = base();
-  delete noPhases.chargingSchedule.chargingSchedulePeriod[0].numberPhases;
-  const cpMax = base();
-  cpMax.chargingProfilePurpose = 'ChargePointMaxProfile';
-  cpMax.chargingSchedule.startSchedule = startSchedule;
-  cpMax.chargingSchedule.chargingSchedulePeriod[0].limit = maxAmps;
-  return [
-    { label: 'TxDefault Absolute +startSchedule', connectorId: CONNECTOR_ID, profile: withStart },
-    { label: 'TxDefault Relative', connectorId: CONNECTOR_ID, profile: relative },
-    { label: `TxDefault stackLevel ${otherStack.stackLevel}`, connectorId: CONNECTOR_ID, profile: otherStack },
-    { label: 'TxDefault without numberPhases', connectorId: CONNECTOR_ID, profile: noPhases },
-    { label: 'TxDefault on connector 0', connectorId: 0, profile: base() },
-    { label: `ChargePointMaxProfile ${maxAmps}A on connector 0`, connectorId: 0, profile: cpMax },
-  ];
 }
 
 /** Configuration keys whose values never go in a log. */
@@ -500,9 +453,6 @@ export class ChargeController {
 
   /** AuthEnabled=false has been sent on this connection - see disableChargerAuth(). */
   private authDisableSent = false;
-
-  /** probeProfileVariants() has run to completion this app run. */
-  private profileProbed = false;
 
   /** Fingerprint of the last [solar] line logged - see onSolarSample(). */
   private loggedSolar = '';
@@ -1046,33 +996,6 @@ export class ChargeController {
         this.host.log(`[charger] config ${formatChargerConfig(res)}`);
       })
       .catch((e) => this.host.log(`[charger] GetConfiguration failed: ${(e as Error).message}`));
-  }
-
-  /**
-   * Diagnostic, once per app run: when every normal write on a connection has
-   * been rejected, try the shapes from profileVariants() in turn and log each
-   * answer, stopping at the first accepted. A SetChargingProfile answer is a bare
-   * status with no reason, so this is the only way to learn what the charger
-   * objects to. Added after a Wallbox factory reset (fw 6.1.20) rejected every
-   * profile with nothing installed and SmartCharging supported. An accepted
-   * variant is only reported, not adopted: appliedAmps is left alone.
-   */
-  private async probeProfileVariants(amps: number): Promise<void> {
-    const variants = profileVariants(amps, this.cfg.maxAmps, this.cfg.phases, new Date());
-    this.host.log(`[charger] every profile rejected - probing ${variants.length} variants at ${amps}A`);
-    for (const v of variants) {
-      if (!this.cp?.connected) return; // not complete: try again on the next link
-      let status: string;
-      try {
-        status = await this.cp.setChargingProfileRaw(v.connectorId, v.profile);
-      } catch (e) {
-        status = `failed (${(e as Error).message})`;
-      }
-      this.host.log(`[charger] profile probe ${v.label}: ${status}`);
-      if (status === 'Accepted') break;
-    }
-    this.profileProbed = true;
-    this.host.log('[charger] profile probe done');
   }
 
   /**
@@ -2533,7 +2456,6 @@ export class ChargeController {
         accepted = await send(null);
         this.host.log(`[charger] profile retry ${accepted ? 'accepted' : 'rejected'}`);
       }
-      if (!accepted && !this.profileProbed && this.cp?.connected) await this.probeProfileVariants(amps);
       // Unless a reconnect or new session has made this acceptance meaningless.
       if (accepted && epoch === this.appliedEpoch) {
         this.appliedAmps = amps;
