@@ -418,6 +418,18 @@ next move.
   duration of the `refreshConfig()` call it triggers (`buildHost().getSetting` checks that cache
   first) — without this, any settings change (`sharedCircuitA` included) would silently apply one
   generation late, only taking effect on the *next* settings save or app restart.
+- **After a Wallbox factory reset (2026-12-20, fw 6.1.20)** two things changed, both handled in
+  `ChargeController`: (1) every profile at **stack level 1** was rejected although the charger reports
+  `ChargeProfileMaxStackLevel=1`, while the same profile at **0** was accepted and obeyed at once, so
+  `STACK_LEVEL` is now 0. A bare `Rejected` gives no reason; it was found by sending one-change
+  variants of the profile (startSchedule, Relative, stack level, no numberPhases, connector 0,
+  ChargePointMaxProfile) and seeing which was accepted - worth repeating if a charger ever rejects
+  every profile again. (2) `AuthEnabled` reset to `true`, which is the "locked" state (a plug-in waits
+  for RFID or the app), so `disableChargerAuth()` sends `AuthEnabled=false` once per link, but only
+  after a profile was accepted, since with auth off the car draws at plug-in. A rejected or failed
+  attempt is retried after the next accepted profile. Also seen: the first link after a ChargeIQ
+  restart answers nothing and is replaced by the charger ~100s later, and the reset's reboots
+  re-triggered the UniFi AP bridge fault (see memory).
 - `SetChargingProfile` uses a **stable** `chargingProfileId`/`stackLevel` so each write replaces the
   last; writes are throttled (`writeThrottleMs`). `TxProfile` while a transaction is live, else
   `TxDefaultProfile`. `limit: 0` = pause (keep the session). **A hard cap (`householdCapAmps()` /

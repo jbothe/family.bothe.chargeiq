@@ -161,7 +161,11 @@ const DEFAULTS: ControllerConfig = {
 };
 
 const PROFILE_ID = 1;
-const STACK_LEVEL = 1;
+// 0, not 1: after a factory reset, Wallbox fw 6.1.20 rejected every profile at
+// stack level 1 despite reporting ChargeProfileMaxStackLevel=1, and accepted the
+// same profile at 0 (and obeyed it at once). Confirmed on hardware 2026-12-20.
+// Level 1 had worked before the reset.
+const STACK_LEVEL = 0;
 const CONNECTOR_ID = 1;
 // 15s rather than 10s: SolarEdge reports roughly every 10s, so this avoids the
 // backstop timer and solar-driven ticks routinely landing at nearly the same
@@ -415,6 +419,12 @@ export class ChargeController {
    * across a reconnect, and re-reporting them on every OCPP blip is noise.
    */
   private loggedMeasurands = new Set<string>();
+
+  /**
+   * AuthEnabled=false has been sent and not failed on this connection - see
+   * disableChargerAuth(). Cleared on every bind and on a failed attempt.
+   */
+  private authDisableSent = false;
 
   /** Fingerprint of the last [solar] line logged - see onSolarSample(). */
   private loggedSolar = '';
@@ -870,6 +880,7 @@ export class ChargeController {
     this.unboundAt = null;
     this.statusSinceBind = false;
     this.solarEvaluatedSinceBind = false;
+    this.authDisableSent = false;
     if (this.cp === cp) {
       // Same ChargePoint reconnected (its client was swapped) - not a fresh
       // bind, but still worth a fresh status, and a tick to resync the limit.
@@ -932,6 +943,32 @@ export class ChargeController {
         if (!ok) this.host.log('[charger] TriggerMessage(MeterValues) not accepted');
       })
       .catch((e) => this.host.log(`[charger] TriggerMessage(MeterValues) failed: ${(e as Error).message}`));
+  }
+
+  /**
+   * Turns the charger's own authorization off (AuthEnabled=false), once per
+   * connection, and only after it has accepted a charging profile. ChargeIQ
+   * accepts every idTag anyway, so the charger's check only adds a lock: with it
+   * on, a plug-in waits for an RFID card or the vendor app. A Wallbox factory
+   * reset turns it back on (confirmed 2026-12-20; before that it started sessions
+   * itself as `NoAuthorization`). Gated on an accepted profile because with auth
+   * off the car starts drawing at plug-in, so ChargeIQ's limit must already hold.
+   * A rejection or failure clears the flag, so the next accepted write retries it.
+   */
+  private disableChargerAuth(): void {
+    const { cp } = this;
+    if (!cp || this.authDisableSent) return;
+    this.authDisableSent = true;
+    const failed = (why: string) => {
+      if (this.cp === cp) this.authDisableSent = false;
+      this.host.log(`[charger] AuthEnabled=false ${why} - will retry after the next accepted profile`);
+    };
+    cp.changeConfiguration('AuthEnabled', 'false')
+      .then((status) => {
+        if (status === 'Accepted') this.host.log('[charger] AuthEnabled=false accepted');
+        else failed(status);
+      })
+      .catch((e) => failed(`failed (${(e as Error).message})`));
   }
 
   private async configureCharger(): Promise<void> {
@@ -2367,6 +2404,7 @@ export class ChargeController {
       if (accepted && epoch === this.appliedEpoch) {
         this.appliedAmps = amps;
         this.host.setCapability('charge_current_applied', amps);
+        this.disableChargerAuth();
         landed = true;
       }
     } catch (err) {

@@ -3627,6 +3627,143 @@ test('an accepted TxProfile write is not followed by a pointless retry', async (
   assert.deepEqual(profileTxIds(), [48], 'the retry is specific to a rejection');
 });
 
+/**
+ * A controller on a charger whose SetChargingProfile and ChangeConfiguration
+ * answers the test controls, recording what it was sent.
+ */
+interface AuthRig {
+  c: ChargeController; cp: ChargePoint; logs: string[];
+  stackLevels: number[]; authSends: () => number;
+  setProfile: (status: string) => void; setAuth: (answer: string | Error) => void;
+}
+
+function makeAuthRig(): AuthRig {
+  let profileStatus = 'Accepted';
+  let authAnswer: string | Error = 'Accepted';
+  const stackLevels: number[] = [];
+  let authSends = 0;
+  const fakeClient: RpcClient = {
+    identity: 'X',
+    handle: () => {},
+    call: async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'SetChargingProfile') {
+        stackLevels.push((params as { csChargingProfiles: { stackLevel: number } }).csChargingProfiles.stackLevel);
+        return { status: profileStatus };
+      }
+      if (method === 'ChangeConfiguration' && (params as { key: string }).key === 'AuthEnabled') {
+        authSends += 1;
+        assert.equal((params as { value: string }).value, 'false');
+        if (authAnswer instanceof Error) throw authAnswer;
+        return { status: authAnswer };
+      }
+      return { status: 'Accepted' };
+    },
+    close: async () => {},
+    on: () => {},
+  };
+  const cp = new ChargePoint({ identity: 'X', authorize: () => true, nextTransactionId: () => 1 });
+  cp.attach(fakeClient);
+  const logs: string[] = [];
+  const host: ControllerHost = {
+    identity: 'X',
+    setCapability: () => {},
+    getSetting: <T>(k: string) => ({
+      minAmps: 6, maxAmps: 32, phases: 1, voltage: 230, maxHouseholdA: 60, householdPhases: 1, writeThrottleMs: 0,
+    } as Record<string, unknown>)[k] as T,
+    getStore: <T>(k: string) => ({ schedule: [] } as Record<string, unknown>)[k] as T,
+    setStore: async () => {},
+    setAvailable: () => {},
+    setUnavailable: () => {},
+    setWarning: () => {},
+    log: (...a) => {
+      logs.push(a.join(' '));
+    },
+    error: () => {},
+  };
+  const cs = { getChargePoint: () => cp, on: () => {}, removeListener: () => {} } as unknown as CentralSystem;
+  const c = new ChargeController(host, cs);
+  c.init();
+  cp.emit('status', { connectorId: 1, errorCode: 'NoError', status: 'Charging' });
+  return {
+    c,
+    cp,
+    logs,
+    stackLevels,
+    authSends: () => authSends,
+    setProfile: (st) => {
+      profileStatus = st;
+    },
+    setAuth: (a) => {
+      authAnswer = a;
+    },
+  };
+}
+
+const waitWrites = () => new Promise((r) => setTimeout(r, 20));
+
+test('charging profiles go out at stack level 0', async () => {
+  // Wallbox fw 6.1.20 rejected every profile at stack level 1 after a factory
+  // reset (despite ChargeProfileMaxStackLevel=1) and accepted the same at 0.
+  const { c, stackLevels } = makeAuthRig();
+  c.setSolarTarget(21);
+  await waitWrites();
+  assert.ok(stackLevels.length >= 1);
+  assert.ok(stackLevels.every((l) => l === 0), `stack levels sent: ${stackLevels.join(',')}`);
+  c.destroy();
+});
+
+test('charger auth is turned off only after a profile is accepted, and once per connection', async () => {
+  const {
+    c, cp, logs, authSends, setProfile,
+  } = makeAuthRig();
+  setProfile('Rejected');
+  c.setSolarTarget(21);
+  await waitWrites();
+  assert.equal(authSends(), 0, 'with no limit holding, auth off would let the car draw the full current at plug-in');
+
+  setProfile('Accepted');
+  c.tick(new Date(), 'timer');
+  await waitWrites();
+  assert.equal(authSends(), 1);
+  assert.ok(logs.includes('[charger] AuthEnabled=false accepted'));
+
+  c.setSolarTarget(15);
+  await waitWrites();
+  assert.equal(authSends(), 1, 'not on every write');
+
+  (c as unknown as { bind(p: ChargePoint): void }).bind(cp);
+  c.setSolarTarget(16);
+  await waitWrites();
+  assert.equal(authSends(), 2, 'again on a new connection - a reset charger may have turned it back on');
+  c.destroy();
+});
+
+test('a rejected or failed AuthEnabled=false is retried after the next accepted profile', async () => {
+  const {
+    c, logs, authSends, setAuth,
+  } = makeAuthRig();
+  setAuth('Rejected');
+  c.setSolarTarget(21);
+  await waitWrites();
+  assert.equal(authSends(), 1);
+  assert.ok(logs.some((l) => l.includes('AuthEnabled=false Rejected - will retry')));
+
+  setAuth(new Error('Call timeout'));
+  c.setSolarTarget(15);
+  await waitWrites();
+  assert.equal(authSends(), 2, 'a rejection does not count as sent');
+  assert.ok(logs.some((l) => l.includes('AuthEnabled=false failed (Call timeout) - will retry')));
+
+  setAuth('Accepted');
+  c.setSolarTarget(16);
+  await waitWrites();
+  assert.equal(authSends(), 3, 'nor does a failure');
+  c.setSolarTarget(17);
+  await waitWrites();
+  assert.equal(authSends(), 3, 'once accepted, it stops');
+  c.destroy();
+});
+
 // ---------------------------------------------------------------------------
 // Reporting a solar feed that has stopped delivering
 // ---------------------------------------------------------------------------
